@@ -7,11 +7,19 @@
    GET /latest  (key) headlines, prices with a year behind them, and the economic calendar
    GET /live    (key) the prices of this moment, at most ten seconds old
    GET /day?id=spy  (key) one price through its last trading day
+   POST /calendar  (key) a linked calendar's file (calendar.js)
+   GET /holdings?s=AAPL,BRK.B  (key) prices for the Portfolio page
+   /push...     (key) reminders on your phone, in push.js
+   GET /canvas  (key) your scores in Canvas, once POST /canvas/setup has its address and token (canvas.js)
 
    Two free keys of your own switch on the rest: FINNHUB_KEY for US prices in real time, FRED_KEY for the figures in the
    economic calendar. Without them, prices are Yahoo's, which can lag, and the calendar has dates only.
    One Durable Object keeps the last good copy. A source that fails keeps what it last gave, with its own older date. */
+import { calendar } from "./calendar.js";
+import { canvas } from "./canvas.js";
 import { schedule, figures, shown, nyDay } from "./econ.js";
+import { holdings, tickers } from "./holdings.js";
+import { Push } from "./push.js";
 
 const DJ = "https://feeds.content.dowjones.io/public/rss/";
 export const FEEDS = [
@@ -21,9 +29,9 @@ export const FEEDS = [
   { k: "tech", s: "WSJ", id: "wsj-tech", u: DJ + "RSSWSJD", n: 5 },
   { k: "hockey", s: "ESPN", id: "espn-nhl", u: "https://www.espn.com/espn/rss/nhl/news", n: 5 }
 ];
-export const PRICES = { spx: "^GSPC", vix: "^VIX", oil: "CL=F", usd: "DX-Y.NYB", btc: "BTC-USD", spy: "SPY", qqq: "QQQ", dia: "DIA", iwm: "IWM", tlt: "TLT", gld: "GLD", uso: "USO", uup: "UUP" };
+export const PRICES = { spx: "^GSPC", ndq: "^IXIC", dji: "^DJI", rut: "^RUT", vix: "^VIX", oil: "CL=F", usd: "DX-Y.NYB", btc: "BTC-USD", spy: "SPY", qqq: "QQQ", dia: "DIA", iwm: "IWM", tlt: "TLT", gld: "GLD", uso: "USO", uup: "UUP" };
 /* the funds Finnhub gives in real time. Its free plan allows 60 calls a minute; eight every ten seconds stay under that */
-const FUNDS = ["spy", "qqq", "dia", "iwm", "tlt", "gld", "uso", "uup"], INDEXES = ["spx", "vix", "oil", "usd"];
+const FUNDS = ["spy", "qqq", "dia", "iwm", "tlt", "gld", "uso", "uup"], INDEXES = ["spx", "ndq", "dji", "rut", "vix", "oil", "usd"];
 const FRESH = 30 * 60 * 1000, OLD = 7 * 864e5, LIVE = 10 * 1000, YAHOO = 60 * 1000;
 const chart = (id, range) => "https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(PRICES[id]) + "?range=" + range + "&interval=1d";
 
@@ -99,16 +107,20 @@ async function load(url) {
   return r.text();
 }
 export class Store {
-  constructor(ctx, env) { this.db = ctx.storage; this.env = env; this.run = this.ask = this.now = null; }
+  constructor(ctx, env) { this.db = ctx.storage; this.env = env; this.run = this.ask = this.now = null; this.push = new Push(ctx.storage, env); this.held = new Map(); }
+  alarm() { return this.push.tick(Date.now()); }
   async fetch(req) {
     const url = new URL(req.url), route = req.method + " " + url.pathname;
     const head = { "cache-control": "no-store", "access-control-allow-origin": new URL(this.env.APP_URL).origin, "vary": "Origin", "x-content-type-options": "nosniff" };
     const json = (o, status) => new Response(JSON.stringify(o), { status: status || 200, headers: { ...head, "content-type": "application/json" } });
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...head, "access-control-allow-methods": "GET", "access-control-allow-headers": "authorization", "access-control-max-age": "86400" } });
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...head, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "authorization, content-type", "access-control-max-age": "86400" } });
     if (route === "GET /") return new Response("The Ascend news connector is running.\n", { headers: { ...head, "content-type": "text/plain; charset=utf-8" } });
     const key = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
     if (!this.env.APP_KEY || this.env.APP_KEY.length < 20) return json({ error: "setup" }, 500);
     if (!(await same(key, this.env.APP_KEY))) return json({ error: "key" }, 401);
+    if (route === "POST /calendar") return calendar(req, head, json);
+    if (/^\/push(\/|$)/.test(url.pathname)) return this.push.fetch(route, req, json);
+    if (url.pathname.startsWith("/canvas")) return canvas(req, route, this.db, json);
     if (route === "GET /live") {
       if (!this.now || Date.now() - this.now.at >= LIVE) { this.ask = this.ask || live(this.now, load, Date.now(), this.env.FINNHUB_KEY).then(n => { this.now = n; }).finally(() => { this.ask = null; }); await this.ask; }
       return json({ at: this.now.at, quotes: Object.values(this.now.q) });
@@ -117,6 +129,7 @@ export class Store {
       const id = url.searchParams.get("id"); if (!Object.hasOwn(PRICES, id)) return json({ error: "path" }, 404);
       try { return json({ id, h: parseDay(JSON.parse(await load("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(PRICES[id]) + "?range=1d&interval=5m"))) }); } catch (e) { return json({ error: "sources" }, 502); }
     }
+    if (route === "GET /holdings") return json({ quotes: await holdings(tickers(url.searchParams.get("s")), this.held, load, Date.now(), parsePrice) });
     if (route !== "GET /latest") return json({ error: "path" }, 404);
     /* two devices asking at once share one round of fetches */
     this.run = this.run || this.latest().finally(() => { this.run = null; });
